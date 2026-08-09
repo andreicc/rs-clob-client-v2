@@ -2324,6 +2324,47 @@ mod authenticated {
         Ok(())
     }
 
+    /// REGRESSION: an HTTP error on an empty-body endpoint must be an `Err`, not `Ok(())`.
+    ///
+    /// `update_balance_allowance` returns no response body, so it cannot go through `crate::request`
+    /// (which would EOF while decoding). The previous implementation called
+    /// `client.execute(request).await?` and returned `Ok(())` — but `reqwest::Client::execute` only
+    /// errors on TRANSPORT failure, so a 401/429/500 was reported to the caller as a successful
+    /// update. Callers that key a "did the refresh happen" metric off this were told yes on every
+    /// server error. Fixed by routing through `crate::request_empty`, which checks the status.
+    #[tokio::test]
+    async fn update_balance_allowance_should_error_on_http_500() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/balance-allowance/update")
+                .header(POLY_ADDRESS, client.address().to_checksum(None))
+                .header(POLY_API_KEY, API_KEY)
+                .header(POLY_PASSPHRASE, PASSPHRASE)
+                .query_param("asset_type", "COLLATERAL")
+                .query_param("token_id", token_1().to_string())
+                .query_param("signature_type", "0");
+            // Empty body WITH an error status — exactly the shape that used to read as success.
+            then.status(StatusCode::INTERNAL_SERVER_ERROR);
+        });
+
+        let request = BalanceAllowanceRequest::builder()
+            .asset_type(AssetType::Collateral)
+            .token_id(token_1())
+            .build();
+        let result = client.update_balance_allowance(request).await;
+
+        mock.assert();
+        assert!(
+            result.is_err(),
+            "a 500 on an empty-body endpoint must surface as Err, got {result:?}"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn is_order_scoring_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();

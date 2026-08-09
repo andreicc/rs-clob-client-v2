@@ -2069,9 +2069,7 @@ impl<K: Kind> Client<Authenticated<K>> {
         let headers = self.create_headers(&request).await?;
         *request.headers_mut() = headers;
 
-        self.client().execute(request).await?;
-
-        Ok(())
+        crate::request_empty(self.client(), request).await
     }
 
     /// Retrieves the user's USDC balance and token allowances.
@@ -2135,9 +2133,7 @@ impl<K: Kind> Client<Authenticated<K>> {
 
         // We have to send the request separately from `self.request` because this endpoint does
         // not return anything in the response body. Otherwise, we would get an EOF error from reqwest
-        self.client().execute(request).await?;
-
-        Ok(())
+        crate::request_empty(self.client(), request).await
     }
 
     /// Checks if an order is eligible for market maker rewards.
@@ -2526,9 +2522,7 @@ impl<K: Kind> Client<Authenticated<K>> {
         *request.headers_mut() = headers;
 
         // The server returns no body; calling `crate::request` would EOF while decoding.
-        self.client().execute(request).await?;
-
-        Ok(())
+        crate::request_empty(self.client(), request).await
     }
 
     /// Returns trades attributed to `builder_code`.
