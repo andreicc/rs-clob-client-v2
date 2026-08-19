@@ -251,6 +251,24 @@ where
                         Ok(Message::Text(text)) if text == "PONG" => {
                             _ = pong_tx.send(Instant::now());
                         }
+                        // KNOWN NON-JSON CONTROL REPLIES, skipped rather than parsed.
+                        //
+                        // `NO NEW ASSETS` is the server's answer to a re-subscribe that names an
+                        // asset set it already holds — observed 0-1.5 s after a market-data stream
+                        // error, i.e. on reconnect. It is 13 bytes of bare text, so
+                        // `serde_json::from_slice` fails on byte 1 and the arm below logs
+                        // `Failed to parse WebSocket message` at WARN. There is no message to lose:
+                        // it is a subscribe acknowledgement.
+                        //
+                        // An EXPLICIT list, not "skip anything that does not look like JSON" — the
+                        // WARN below is the only thing that would ever tell us the venue changed a
+                        // payload shape, and widening this to a heuristic would silence that too.
+                        // A new control string re-appears in the log, which is the correct
+                        // behaviour: it is news.
+                        Ok(Message::Text(text)) if text == "NO NEW ASSETS" => {
+                            #[cfg(feature = "tracing")]
+                            tracing::debug!(%text, "WebSocket control reply; not a message");
+                        }
                         Ok(Message::Text(text)) => {
                             #[cfg(feature = "tracing")]
                             tracing::trace!(%text, "Received WebSocket text message");

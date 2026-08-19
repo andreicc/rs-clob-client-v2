@@ -1,5 +1,5 @@
 use bon::Builder;
-use serde::Deserialize;
+use serde::{Deserialize, de};
 use serde_json::Value;
 use serde_with::{DefaultOnNull, DisplayFromStr, NoneAsEmptyString, serde_as};
 #[cfg(feature = "tracing")]
@@ -399,6 +399,31 @@ pub enum OrderMessageType {
     Unknown(String),
 }
 
+/// `""` means "no value", every other string or number parses as it always did.
+///
+/// **A strict superset of the previous behaviour, and that is the point.** The obvious fix is
+/// `#[serde_as(as = "NoneAsEmptyString")]`, matching `transaction_hash` 25 lines above, and it was
+/// not used: that adaptor deserializes the wire value as a STRING and then `FromStr`s it, so it
+/// would reject a JSON NUMBER that the plain `Option<Decimal>` accepts today. Every captured
+/// payload sends these fields as strings (`"size_matched": "0"` in this crate's own websocket
+/// fixture), but "every payload we have captured" is not "every payload", and this field sits on
+/// the authenticated user channel of a live trading process. Delegating to the normal path keeps
+/// both spellings working and can only turn a current ERROR into `None`.
+fn empty_string_as_none_decimal<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        // Fully-qualified: `Decimal` has an INHERENT `deserialize([u8; 16])` that shadows the
+        // trait method and resolves first.
+        Some(v) => <Decimal as Deserialize>::deserialize(v)
+            .map(Some)
+            .map_err(de::Error::custom),
+    }
+}
+
 /// User order update message (authenticated channel only).
 #[non_exhaustive]
 #[serde_as]
@@ -427,10 +452,15 @@ pub struct OrderMessage {
     #[serde(default)]
     pub order_owner: Option<ApiKey>,
     /// Original order size
-    #[serde(default)]
+    #[serde(default, deserialize_with = "empty_string_as_none_decimal")]
     pub original_size: Option<Decimal>,
     /// Amount matched so far
-    #[serde(default)]
+    ///
+    /// The venue writes `""` — an empty string, not `"0"` and not `null` — on a CANCELLATION for an
+    /// order that matched nothing. `#[serde(default)]` covers absent and null but not that, so the
+    /// whole frame failed to deserialize and `ws::connection` logged
+    /// `Failed to parse WebSocket message` and dropped it.
+    #[serde(default, deserialize_with = "empty_string_as_none_decimal")]
     pub size_matched: Option<Decimal>,
     /// Unix timestamp of event
     #[serde(default)]
@@ -1223,5 +1253,63 @@ mod tests {
             }
             _ => panic!("Expected MarketResolved message"),
         }
+    }
+
+    /// **THE CANCELLATION SHAPE THE VENUE ACTUALLY SENDS.** On an order killed with nothing matched
+    /// it writes `size_matched: ""` — an empty string, not `"0"` and not `null`. `#[serde(default)]`
+    /// covers absent and null but not that, so the whole frame failed to deserialize and
+    /// `ws::connection` dropped it with `Failed to parse WebSocket message`.
+    ///
+    /// Observed live 2026-08-18/19: 37 such frames in 16.4 h on one box, every one a FAK-no-liquidity
+    /// or penny-FOK cancellation — by-design never-fill orders carrying `associate_trades: []`, so no
+    /// fill information was lost. The noise was the defect.
+    #[test]
+    fn an_empty_decimal_string_is_none_and_every_other_spelling_still_parses() {
+        let base = serde_json::json!({
+            "asset_id": "1",
+            "id": "0xabc",
+            "market": "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "price": "0.99",
+            "side": "BUY",
+        });
+        let with = |v: serde_json::Value| {
+            let mut j = base.clone();
+            j["size_matched"] = v.clone();
+            j["original_size"] = v;
+            serde_json::from_value::<OrderMessage>(j)
+        };
+
+        // THE BUG: an empty string parsed as "no value" instead of failing the whole frame.
+        let o =
+            with(serde_json::Value::String(String::new())).expect("the cancellation shape parses");
+        assert_eq!(o.size_matched, None);
+        assert_eq!(o.original_size, None);
+
+        // CONTROLS — every previously-working spelling must still work, or this "fix" would have
+        // broken every ordinary order message. The JSON-NUMBER case is why the patch delegates to
+        // the normal path instead of using `NoneAsEmptyString`, which would reject it.
+        assert_eq!(
+            with(serde_json::Value::String("2.5".to_owned()))
+                .unwrap()
+                .size_matched,
+            Some(Decimal::new(25, 1))
+        );
+        assert_eq!(
+            with(serde_json::json!(2.5)).unwrap().size_matched,
+            Some(Decimal::new(25, 1))
+        );
+        assert_eq!(with(serde_json::Value::Null).unwrap().size_matched, None);
+        // Absent entirely — `#[serde(default)]` still applies.
+        assert_eq!(
+            serde_json::from_value::<OrderMessage>(base.clone())
+                .unwrap()
+                .size_matched,
+            None
+        );
+
+        // A GENUINELY MALFORMED value must still be an ERROR. Without this, "empty means none"
+        // could quietly widen into "anything unparseable means none", which is how a real venue
+        // change would stop being visible.
+        with(serde_json::Value::String("not-a-number".to_owned())).unwrap_err();
     }
 }
