@@ -270,6 +270,7 @@ impl<S: Signer, K: Kind> AuthenticationBuilder<'_, S, K> {
                 client: inner.client,
                 tick_sizes: inner.tick_sizes,
                 neg_risk: inner.neg_risk,
+                market_versions: inner.market_versions,
                 fee_rate_bps: inner.fee_rate_bps,
                 fee_infos: inner.fee_infos,
                 token_condition_map: inner.token_condition_map,
@@ -458,6 +459,9 @@ struct ClientInner<S: State> {
     tick_sizes: DashMap<U256, TickSize>,
     /// Local cache representing whether this token is part of a `neg_risk` market
     neg_risk: DashMap<U256, bool>,
+    /// Local cache of each asset's market version (`/clob-markets/{id}` `v`), see
+    /// [`Client::market_version`].
+    market_versions: DashMap<U256, String>,
     /// V1 `/fee-rate` cache. V2 fee calculation uses [`Self::fee_infos`] instead.
     fee_rate_bps: DashMap<U256, FeeRateResponse>,
     /// V2 fee parameters from `/clob-markets/{id}` `fd`, used for market-order fee sizing.
@@ -576,6 +580,7 @@ impl<S: State> Client<S> {
         self.inner.tick_sizes.clear();
         self.inner.fee_rate_bps.clear();
         self.inner.neg_risk.clear();
+        self.inner.market_versions.clear();
         self.inner.builder_fee_rates.clear();
     }
 
@@ -619,6 +624,44 @@ impl<S: State> Client<S> {
     /// ```
     pub fn set_neg_risk(&self, token_id: U256, neg_risk: bool) {
         self.inner.neg_risk.insert(token_id, neg_risk);
+    }
+
+    /// Seeds the market-version cache [`Self::market_version`] reads, from a value the caller
+    /// already holds (Gamma's `version`), so the first order needs no lookup.
+    pub fn set_market_version(&self, asset_id: U256, version: impl Into<String>) {
+        self.inner.market_versions.insert(asset_id, version.into());
+    }
+
+    /// The version of the market `asset_id` trades in (`"v1"`, `"v2"`), from the cache, else from
+    /// `/clob-markets/{id}` (resolving the condition via `/markets-by-token` if needed).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lookup fails or the venue reports no version for the market: the
+    /// caller cannot then know which exchange signs the order, and must not guess.
+    pub async fn market_version(&self, asset_id: U256) -> Result<String> {
+        if let Some(version) = self.inner.market_versions.get(&asset_id) {
+            return Ok(version.clone());
+        }
+        let condition_id = if let Some(cid) = self.inner.token_condition_map.get(&asset_id) {
+            *cid
+        } else {
+            let market = self.market_by_token(asset_id).await?;
+            self.inner
+                .token_condition_map
+                .insert(asset_id, market.condition_id);
+            market.condition_id
+        };
+        self.clob_market_info(&condition_id.to_string()).await?;
+        self.inner
+            .market_versions
+            .get(&asset_id)
+            .map(|version| version.clone())
+            .ok_or_else(|| {
+                Error::validation(format!(
+                    "the venue reports no market version for asset {asset_id}"
+                ))
+            })
     }
 
     /// Pre-populates the fee rate cache for a token, avoiding the HTTP call.
@@ -1329,6 +1372,11 @@ impl<S: State> Client<S> {
             self.inner
                 .token_condition_map
                 .insert(token.token_id, response.condition_id);
+            if let Some(version) = &response.version {
+                self.inner
+                    .market_versions
+                    .insert(token.token_id, version.clone());
+            }
         }
 
         Ok(response)
@@ -1491,6 +1539,7 @@ impl Client<Unauthenticated> {
                 client,
                 tick_sizes: DashMap::new(),
                 neg_risk: DashMap::new(),
+                market_versions: DashMap::new(),
                 fee_rate_bps: DashMap::new(),
                 fee_infos: DashMap::new(),
                 token_condition_map: DashMap::new(),
@@ -1607,6 +1656,7 @@ impl<K: Kind> Client<Authenticated<K>> {
                 client: inner.client,
                 tick_sizes: inner.tick_sizes,
                 neg_risk: inner.neg_risk,
+                market_versions: inner.market_versions,
                 fee_rate_bps: inner.fee_rate_bps,
                 fee_infos: inner.fee_infos,
                 token_condition_map: inner.token_condition_map,

@@ -783,6 +783,12 @@ pub struct ClobMarketInfoResponse {
     pub taker_base_fee: Option<Decimal>,
     #[serde(rename = "rfqe", default)]
     pub rfq_enabled: bool,
+    /// The market's version (`"v1"`, `"v2"`). A `"v2"` market's outcomes are Polymarket V2
+    /// position IDs, traded on Exchange V3: its orders must be built with
+    /// [`OrderBuilder::position_id`](crate::clob::order_builder::OrderBuilder::position_id).
+    /// `None` when the venue sent no `v`.
+    #[serde(rename = "v", default)]
+    pub version: Option<String>,
 }
 
 #[non_exhaustive]

@@ -891,6 +891,78 @@ mod unauthenticated {
         Ok(())
     }
 
+    /// A V2 market (verbatim `/markets-by-token` and `/clob-markets` bodies of ITF Schlagenhauf v
+    /// Domenc, 2026-12-03): `market_version` resolves the condition, reads `v`, and caches it for
+    /// both outcomes, so the second lookup makes no request.
+    #[tokio::test]
+    async fn market_version_reads_v_from_clob_markets_and_caches_it() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = Client::new(&server.base_url(), Config::default())?;
+        let yes = "783638123163512126266515895531557107968632893522922470130199680821122564096";
+        let no = "783638123163512126266515895531557107968632893522922470130199680821122564097";
+        let condition = "0x01bb860176a8c0b33f9f4909a6679f5897000000000000000000000000000000";
+        let by_token = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/markets-by-token/{no}"));
+            then.status(StatusCode::OK).json_body(json!({
+                "condition_id": condition,
+                "primary_token_id": yes,
+                "secondary_token_id": no
+            }));
+        });
+        let info = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/clob-markets/{condition}"));
+            then.status(StatusCode::OK).json_body(json!({
+                "gst": "2026-12-03T15:14:46.503Z",
+                "r": { "mi": 50, "ma": 4.5, "moas": 30 },
+                "t": [ { "t": yes, "o": "Noah Schlagenhauf" }, { "t": no, "o": "Mathys Domenc" } ],
+                "c": condition,
+                "sd": 1, "mos": 5, "mts": 0.001, "mbf": 1000, "tbf": 1000,
+                "cbos": true, "aot": "2026-12-03T00:59:13Z", "ibce": true,
+                "fd": { "r": 0.05, "e": 1, "to": true },
+                "v": "v2"
+            }));
+        });
+        assert_eq!(client.market_version(U256::from_str(no)?).await?, "v2");
+        assert_eq!(client.market_version(U256::from_str(yes)?).await?, "v2");
+        by_token.assert_hits(1);
+        info.assert_hits(1);
+        Ok(())
+    }
+
+    /// A market whose `/clob-markets` body carries no `v` has no known version: the lookup fails
+    /// rather than guessing an exchange.
+    #[tokio::test]
+    async fn market_version_without_v_is_an_error() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = Client::new(&server.base_url(), Config::default())?;
+        let asset = "58932827438818170513230893392684302873716776312144361528238673171092470840229";
+        let condition = "0x4c27acaae6b9528e6121c226f0c7e253073c0ecdee87eed1bca5b2fe4028e6ee";
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/markets-by-token/{asset}"));
+            then.status(StatusCode::OK).json_body(json!({
+                "condition_id": condition,
+                "primary_token_id": asset,
+                "secondary_token_id": "1"
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/clob-markets/{condition}"));
+            then.status(StatusCode::OK).json_body(json!({
+                "t": [ { "t": asset, "o": "Team Falcons" } ],
+                "c": condition, "mts": 0.001
+            }));
+        });
+        assert!(client.market_version(U256::from_str(asset)?).await.is_err());
+        // A seeded value answers without any request.
+        client.set_market_version(U256::from_str(asset)?, "v1");
+        assert_eq!(client.market_version(U256::from_str(asset)?).await?, "v1");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn sampling_markets_should_succeed() -> anyhow::Result<()> {
         let server = MockServer::start();
